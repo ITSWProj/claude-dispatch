@@ -40,6 +40,43 @@
  * processi, claude_start e claude_run. Fino alla 0.2.0 i processi di claude_run
  * non erano registrati da nessuna parte — erano istanze vive e invisibili al
  * server. Da qui la Map `jobsRun`.
+ *
+ * ---------------------------------------------------------------------------
+ * NOVITÀ 0.4.0 — FALLIMENTI CHE NON VANNO RITENTATI
+ * ---------------------------------------------------------------------------
+ * Stesso problema del tetto di concorrenza, altra causa. Un errore di
+ * autenticazione o di quota, riportato come fallimento generico, somiglia a un
+ * guasto transitorio: il modello riprova, e ogni tentativo è uno spawn che
+ * costa secondi e memoria per fallire in modo identico.
+ *
+ * La risposta è un CIRCUITO che si apre al primo fallimento riconosciuto e fa
+ * fallire i successivi in un millisecondo, con un messaggio che dice cosa fare.
+ * Ma la durata NON può essere unica, perché le cause non si comportano allo
+ * stesso modo:
+ *
+ *   - PERSISTENTE (login scaduto, token revocato, nessuna credenziale
+ *     risolvibile): nessuna attesa lo risolve, serve un'azione umana. Circuito
+ *     appiccicoso finché non lo si riapre a mano.
+ *   - TRANSITORIO (il rinnovo del token fallito una volta): si risolve da solo
+ *     alla chiamata successiva. Circuito brevissimo, poi si riverifica sul campo.
+ *   - QUOTA (limite di piano, crediti esauriti): si risolve da solo, ma a un
+ *     orario noto che il messaggio d'errore spesso contiene.
+ *
+ * PERCHÉ IL CASO TRANSITORIO ESISTE DAVVERO: il token OAuth scade, e la prima
+ * invocazione dopo una pausa lunga lo rinnova e riscrive il file di credenziali.
+ * Osservabile: quel file resta intoccato per un'intera giornata di lavoro e
+ * cambia solo al primo comando del mattino. In quella finestra l'autenticazione
+ * è in movimento.
+ *
+ * E QUI IL DISPATCH SI FA MALE DA SOLO: lanciando in parallelo, può mandare due
+ * processi a freddo sullo stesso rinnovo. Uno ruota il token, l'altro si ritrova
+ * quello vecchio. Un utente al terminale apre una sessione per volta e questa
+ * corsa non la vede mai. Da qui il LOCK DI RISCALDAMENTO più sotto.
+ *
+ * La correzione strutturale, però, è fuori da questo file: autenticarsi con un
+ * token a vita lunga (`claude setup-token`) passato nel campo "env" della
+ * configurazione di Claude Desktop. Chi non usa il login salvato non attraversa
+ * mai il percorso di rinnovo, e tutto questo capitolo diventa inutile.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -136,6 +173,18 @@ const jobsRun = new Map();
  */
 const ultimaSessione = new Map();
 
+/**
+ * Circuito aperto, oppure null se si può procedere.
+ * { tipo, dettaglio, apertoIl, riapreA }  — riapreA = null significa appiccicoso.
+ */
+let circuito = null;
+
+/** Ultimo istante in cui è partito un processo. Serve a capire se siamo a freddo. */
+let ultimaAttivita = 0;
+
+/** Promise in attesa mentre un processo "riscalda" l'autenticazione, o null. */
+let riscaldamentoInCorso = null;
+
 /** Promise che si risolve dopo ms millisecondi. Usata come "corsia" del race. */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -170,6 +219,46 @@ const SOGLIA_RAM_MB = 2000;
  * muovendo, servono due istanti separati.
  */
 const CAMPIONE_CPU_MS = 700;
+
+/**
+ * Quanto resta aperto il circuito per un fallimento TRANSITORIO.
+ *
+ * Breve di proposito: la causa tipica (un rinnovo di token andato storto) si
+ * risolve alla chiamata dopo. Un blocco lungo qui punirebbe l'utente per un
+ * problema già passato. Serve solo a spezzare la raffica di retry immediati.
+ */
+const CIRCUITO_TRANSITORIO_MS = 60 * 1000;
+
+/**
+ * Ogni quanto si concede un tentativo di verifica quando il fallimento sembra
+ * definitivo. Non è un'attesa che risolve il problema: è la frequenza con cui
+ * si controlla se qualcuno l'ha risolto altrove. Vedi registraFallimento().
+ */
+const CIRCUITO_PERSISTENTE_MS = 5 * 60 * 1000;
+
+/**
+ * Dopo quanta inattività si considera "fredda" la prossima invocazione.
+ *
+ * Su un avvio a freddo può scattare il rinnovo del token. Sotto questa soglia
+ * il token è stato quasi certamente già rinnovato da un processo precedente e
+ * il lock non serve.
+ */
+const FREDDO_MS = 30 * 60 * 1000;
+
+/**
+ * Tetto al tempo in cui il lock di riscaldamento resta chiuso.
+ *
+ * Il lock andrebbe rilasciato quando l'autenticazione è risolta, ma quel momento
+ * non è osservabile dall'esterno: con --output-format json non arriva nulla su
+ * stdout fino alla fine. Si rilascia quindi al termine del job OPPURE allo
+ * scadere di questo tetto, quello che viene prima — altrimenti un lavoro lungo
+ * bloccherebbe tutti gli altri per tutta la sua durata.
+ *
+ * È un'euristica: copre il tempo di avvio, non garantisce che il rinnovo sia
+ * concluso. Il caso che elimina — due processi lanciati insieme che partono
+ * entrambi a freddo — è comunque quello che conta.
+ */
+const RISCALDAMENTO_MAX_MS = 45 * 1000;
 
 // ---------------------------------------------------------------------------
 // IDENTITÀ DEL PROGETTO
@@ -439,6 +528,352 @@ async function scansionaAltri() {
 }
 
 // ---------------------------------------------------------------------------
+// MODO DI AUTENTICAZIONE
+// ---------------------------------------------------------------------------
+
+/**
+ * Claude Code accetta più credenziali, e il server non ne sceglie nessuna: si
+ * limita a osservare quale c'è. Serve a due cose diverse, ed è la seconda a
+ * giustificare la funzione.
+ *
+ * 1. DARE IL CONSIGLIO GIUSTO. "Rifai il login" è un suggerimento sbagliato per
+ *    chi si autentica con un token in ambiente — e non solo inutile: con una
+ *    credenziale d'ambiente presente, il login salvato non viene nemmeno
+ *    consultato, quindi rifarlo non cambia niente e fa perdere tempo.
+ *
+ * 2. DECIDERE SE SERVE IL LOCK DI RISCALDAMENTO. Il rinnovo del token OAuth
+ *    esiste solo per il login salvato. Chi usa un token a vita lunga o una
+ *    chiave API non attraversa quel percorso, e serializzare la prima chiamata
+ *    a freddo sarebbe un costo senza contropartita.
+ *
+ * PRECEDENZA: le variabili d'ambiente prevalgono sul login salvato. Questa
+ * funzione riflette quell'ordine, ma resta un'inferenza dall'esterno: la
+ * risposta autorevole la dà `/status` dentro una sessione interattiva.
+ *
+ * Nota su ciò che il server vede davvero: solo il proprio `process.env`, cioè
+ * quello che Claude Desktop gli ha passato. Una variabile esportata nella tua
+ * shell NON compare qui, ed è esattamente il motivo per cui va messa nel campo
+ * "env" della configurazione.
+ */
+function rilevaModoAuth() {
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+    return {
+      modo: "token",
+      etichetta: "token a vita lunga (CLAUDE_CODE_OAUTH_TOKEN)",
+      rinnovaToken: false,
+    };
+  }
+
+  if (process.env.ANTHROPIC_API_KEY) {
+    return {
+      modo: "apikey",
+      etichetta: "chiave API (ANTHROPIC_API_KEY)",
+      rinnovaToken: false,
+    };
+  }
+
+  // Nessuna credenziale nell'ambiente: resta il login salvato su disco.
+  // Se ne verifica solo l'esistenza — il contenuto non ci riguarda, e su alcune
+  // piattaforme può non essere nemmeno un file (su macOS può stare nel
+  // portachiavi). L'assenza del file quindi non prova l'assenza di un login.
+  const percorso = path.join(os.homedir(), ".claude", ".credentials.json");
+  const presente = existsSync(percorso);
+
+  return {
+    modo: presente ? "login" : "incerto",
+    etichetta: presente
+      ? "login salvato (rinnovo automatico del token)"
+      : "nessuna credenziale visibile nell'ambiente del server",
+    // Nel dubbio si assume il percorso che richiede la protezione: un lock
+    // inutile costa qualche secondo, la corsa sul rinnovo costa un errore.
+    rinnovaToken: true,
+    percorso,
+    presente,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLASSIFICAZIONE DEI FALLIMENTI
+// ---------------------------------------------------------------------------
+
+/**
+ * Codici strutturati emessi da Claude Code in modalità non interattiva.
+ * Vanno preferiti al confronto testuale: non cambiano con la formulazione
+ * del messaggio.
+ */
+const CODICI_PERSISTENTI = ["authentication_failed", "oauth_org_not_allowed"];
+
+/**
+ * Stati che NESSUNA attesa risolve: serve un intervento umano.
+ *
+ * Il primo della lista è il più importante per questo server. È il messaggio dei
+ * contesti in background e SDK, dove il controllo interattivo del login non gira
+ * prima della richiesta — cioè esattamente un processo lanciato via spawn da qui.
+ * Nota che contiene "apiKey" in camelCase: cercare "api key" con lo spazio non lo
+ * intercetterebbe.
+ */
+const PATTERN_PERSISTENTI = [
+  "could not resolve authentication method",
+  "expected one of apikey",
+  "not logged in",
+  "login expired",
+  "oauth token revoked",
+  "oauth token has expired",
+  "does not meet scope requirement",
+  "apikeyhelper script is failing",
+  "organization has been disabled",
+  "disabled api key authentication",
+  "disabled claude subscription access",
+  "invalid api key",
+  "401 invalid authentication credentials",
+  // Forma non interattiva di "Login expired": le credenziali salvate sono già
+  // state cancellate, quindi è uno stato definitivo nonostante il verbo al
+  // passato faccia pensare a un inciampo.
+  "failed to authenticate",
+  "session expired and could not be refreshed",
+  // Due formulazioni della stessa condizione, a seconda di dove compare.
+  "rejected the session token",
+  "session token rejected",
+];
+
+/**
+ * Fallimenti che un comando ESTERNO può risolvere senza rifare il login a
+ * Claude Code — tipicamente il rinnovo di credenziali di un provider cloud.
+ * Ha senso riprovare dopo poco: l'utente può averlo appena eseguito.
+ */
+const PATTERN_TRANSITORI = [
+  "credentials expired or invalid",
+  "aws authentication failed",
+  "default-chain credential resolve timed out",
+];
+
+/** Limiti d'uso: si sbloccano da soli, spesso a un orario indicato nel messaggio. */
+const PATTERN_QUOTA = [
+  "credit balance is too low",
+  "hit your session limit",
+  "hit your weekly limit",
+  "hit your opus limit",
+  "usage credits required",
+];
+
+/**
+ * Classifica un fallimento. Ritorna null se non è una causa nota.
+ *
+ * L'ordine dei controlli conta: "login expired" e "failed to authenticate"
+ * descrivono la stessa situazione da due surface diverse, ma la prima è lo stato
+ * definitivo e la seconda può essere un inciampo passeggero. Il persistente va
+ * valutato per primo, altrimenti un caso senza uscita verrebbe trattato come
+ * transitorio e riprovato a vuoto ogni minuto.
+ */
+function classificaFallimento(testo, risultatoJson) {
+  const t = String(testo || "").toLowerCase();
+
+  const codice = risultatoJson?.error_code ?? risultatoJson?.subtype ?? "";
+  if (CODICI_PERSISTENTI.includes(codice)) {
+    return { tipo: "persistente", dettaglio: `codice ${codice}` };
+  }
+
+  const trova = (lista) => lista.find((p) => t.includes(p));
+
+  const p = trova(PATTERN_PERSISTENTI);
+  if (p) return { tipo: "persistente", dettaglio: estraiRiga(testo, p) };
+
+  const q = trova(PATTERN_QUOTA);
+  if (q) return { tipo: "quota", dettaglio: estraiRiga(testo, q) };
+
+  const tr = trova(PATTERN_TRANSITORI);
+  if (tr) return { tipo: "transitorio", dettaglio: estraiRiga(testo, tr) };
+
+  return null;
+}
+
+/** Isola la riga che contiene il pattern, per non riversare tutto lo stderr. */
+function estraiRiga(testo, pattern) {
+  const riga = String(testo)
+    .split(/\r?\n/)
+    .find((r) => r.toLowerCase().includes(pattern));
+  return (riga || String(testo)).trim().slice(0, 300);
+}
+
+/**
+ * Apre il circuito. Chiamata dai rami di fallimento, mai su un esito riuscito:
+ * un output andato a buon fine può parlare di autenticazione senza esserne
+ * vittima (per esempio se hai chiesto all'agente di sistemare proprio quello).
+ */
+function registraFallimento(testo, risultatoJson) {
+  const esito = classificaFallimento(testo, risultatoJson);
+  if (!esito) return;
+
+  // PERCHÉ ANCHE IL PERSISTENTE SI RIAPRE.
+  // Un circuito chiuso per sempre sarebbe corretto solo se la classificazione
+  // fosse infallibile. Non lo è: la corsa sul rinnovo del token descritta in
+  // testa al file non ha un messaggio proprio e può presentarsi con le stesse
+  // parole di un login davvero scaduto. Bloccare fino a un intervento manuale
+  // punirebbe una condizione che si sarebbe risolta da sola.
+  //
+  // Il compromesso è una riapertura lenta: si concede UN tentativo di verifica
+  // ogni CIRCUITO_PERSISTENTE_MS. Se il problema è reale, quel tentativo
+  // fallisce e richiude il circuito — costo: uno spawn ogni cinque minuti.
+  // Se era spurio, il servizio riprende da solo.
+  const durata =
+    esito.tipo === "persistente" || esito.tipo === "quota"
+      ? CIRCUITO_PERSISTENTE_MS
+      : CIRCUITO_TRANSITORIO_MS;
+
+  circuito = {
+    tipo: esito.tipo,
+    dettaglio: esito.dettaglio,
+    apertoIl: Date.now(),
+    riapreA: Date.now() + durata,
+  };
+}
+
+/**
+ * Ritorna il testo del rifiuto se il circuito è aperto, altrimenti null.
+ *
+ * Come per il tetto di concorrenza, il messaggio è parte del meccanismo: deve
+ * dire a chiare lettere che non si riprova, altrimenti il modello ritenta e il
+ * circuito serve a poco.
+ */
+function controllaCircuito() {
+  if (!circuito) return null;
+
+  if (Date.now() > circuito.riapreA) {
+    circuito = null; // scaduto: si concede un tentativo di verifica sul campo
+    return null;
+  }
+
+  const base = `RIFIUTATO — ${
+    circuito.tipo === "quota" ? "limite d'uso raggiunto" : "problema di autenticazione"
+  }.\n\nDettaglio: ${circuito.dettaglio}\n\n`;
+
+  if (circuito.tipo === "quota") {
+    return (
+      base +
+      `Il limite si sblocca da solo; se il messaggio indica un orario di reset, è quello. ` +
+      `NON riprovare prima: ogni tentativo fallisce allo stesso modo. Riferisci all'utente.`
+    );
+  }
+
+  if (circuito.tipo === "transitorio") {
+    const fra = Math.ceil((circuito.riapreA - Date.now()) / 1000);
+    return (
+      base +
+      `Sembra un inciampo passeggero, tipicamente un rinnovo di token. ` +
+      `NON riprovare subito: i prossimi ${fra}s verrebbero rifiutati senza nemmeno avviare un processo. ` +
+      `Riferisci all'utente e riprova dopo, oppure verifica subito con claude_status(riprova_auth: true).`
+    );
+  }
+
+  const fraMin = Math.max(1, Math.ceil((circuito.riapreA - Date.now()) / 60000));
+  return (
+    base +
+    `Quasi certamente non si risolve da solo. NON riprovare e non usare altri strumenti ` +
+    `di claude-dispatch (un tentativo di verifica sarà consentito tra ${fraMin} min, ma ` +
+    `fallirà allo stesso modo se nel frattempo non è cambiato nulla).\n\n` +
+    consiglioAuth()
+  );
+}
+
+/**
+ * Il rimedio da proporre, scelto in base alla credenziale effettivamente in uso.
+ *
+ * Il caso che rende necessaria questa distinzione è il secondo: con una
+ * credenziale nell'ambiente, il login salvato non viene consultato affatto.
+ * Suggerire "rifai il login" manderebbe l'utente a fare un'operazione che non
+ * tocca la credenziale che sta davvero fallendo.
+ */
+function consiglioAuth() {
+  const auth = rilevaModoAuth();
+  const testa = `Credenziale attualmente vista dal server: ${auth.etichetta}.\n\n`;
+
+  if (auth.modo === "token") {
+    return (
+      testa +
+      `Riferisci all'utente: il token è probabilmente scaduto o revocato. Va rigenerato da ` +
+      `terminale con "claude setup-token" e sostituito nel campo "env" di ` +
+      `claude_desktop_config.json, poi va riavviato Claude Desktop.\n` +
+      `ATTENZIONE: rifare il login con "claude" NON risolve finché la variabile è presente, ` +
+      `perché la credenziale d'ambiente ha la precedenza sul login salvato.`
+    );
+  }
+
+  if (auth.modo === "apikey") {
+    return (
+      testa +
+      `Riferisci all'utente: la chiave API è stata rifiutata. Va verificata o rigenerata nella ` +
+      `Console, e sostituita nel campo "env" di claude_desktop_config.json.\n` +
+      `ATTENZIONE: rifare il login con "claude" NON risolve finché ANTHROPIC_API_KEY è presente, ` +
+      `perché ha la precedenza sul login salvato. Per passare all'abbonamento va rimossa dal ` +
+      `campo "env".`
+    );
+  }
+
+  // login o incerto: entrambe le vie sono aperte, si presentano tutte e due.
+  return (
+    testa +
+    `Riferisci all'utente. Due vie, in ordine di robustezza:\n` +
+    `1. TOKEN (consigliato per questo server): eseguire "claude setup-token" da terminale e ` +
+    `mettere il valore nel campo "env" di claude_desktop_config.json come ` +
+    `CLAUDE_CODE_OAUTH_TOKEN, poi riavviare Claude Desktop. Chi non usa il login salvato non ` +
+    `attraversa mai il rinnovo automatico del token, che è la causa più comune di questo errore.\n` +
+    `2. LOGIN: aprire un terminale, eseguire "claude" e completare l'accesso. Più semplice, ma ` +
+    `il token andrà rinnovato periodicamente e il rinnovo può fallire proprio qui.\n\n` +
+    `In entrambi i casi: una variabile esportata nella shell NON basta. Claude Desktop non ` +
+    `lancia questo server da una shell, quindi né lui né i suoi figli la ereditano — deve stare ` +
+    `nel campo "env" della configurazione.\n\n` +
+    `Dopo aver risolto, chiamare claude_status(riprova_auth: true) per riabilitare subito gli avvii.`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// LOCK DI RISCALDAMENTO
+// ---------------------------------------------------------------------------
+
+/**
+ * Serializza la PRIMA invocazione dopo un periodo di inattività.
+ *
+ * Il problema: su un avvio a freddo Claude Code può dover rinnovare il token
+ * OAuth e riscrivere il file di credenziali. Due processi lanciati insieme in
+ * quel momento corrono sullo stesso rinnovo — uno ruota il token, l'altro resta
+ * con quello vecchio. È uno scenario che il dispatch crea perché lancia in
+ * parallelo, e che un utente al terminale non incontra mai.
+ *
+ * Ritorna una funzione di rilascio se il chiamante ha preso il lock, altrimenti
+ * null (o dopo aver atteso che il precedente lo liberasse).
+ */
+async function attendiRiscaldamento() {
+  // Chi non usa il login salvato non attraversa il rinnovo del token: non c'è
+  // nessuna corsa da evitare, e serializzare sarebbe un costo puro.
+  if (!rilevaModoAuth().rinnovaToken) return null;
+
+  if (riscaldamentoInCorso) {
+    // Qualcuno sta già riscaldando: si aspetta e si parte a caldo.
+    await riscaldamentoInCorso;
+    return null;
+  }
+
+  if (Date.now() - ultimaAttivita < FREDDO_MS) return null;
+
+  let sblocca;
+  riscaldamentoInCorso = new Promise((r) => { sblocca = r; });
+
+  // Rete di sicurezza: se il chiamante dimentica di rilasciare (o muore in un
+  // ramo non previsto), il lock si apre comunque e non blocca il server per
+  // sempre. Un lock senza scadenza è un deadlock in attesa di succedere.
+  const salvagente = setTimeout(() => {
+    riscaldamentoInCorso = null;
+    sblocca();
+  }, RISCALDAMENTO_MAX_MS);
+
+  return () => {
+    clearTimeout(salvagente);
+    riscaldamentoInCorso = null;
+    sblocca();
+  };
+}
+
+// ---------------------------------------------------------------------------
 // CONTABILITÀ DEI LAVORI ATTIVI
 // ---------------------------------------------------------------------------
 
@@ -657,16 +1092,25 @@ function avviaClaude(prompt, cwd, sessionId) {
           if (job.risultato?.session_id) {
             ultimaSessione.set(cwdNorm, job.risultato.session_id);
           }
+          // Uscita pulita non significa esito riuscito: Claude Code può
+          // terminare con codice 0 e riportare il fallimento dentro il JSON.
+          if (job.risultato?.is_error) {
+            registraFallimento(String(job.risultato.result ?? ""), job.risultato);
+          }
         } catch {
           // Capita se claude stampa qualcosa che non è JSON: un avviso, una
           // richiesta di login. Meglio riportare i primi caratteri che lasciare
           // esplodere l'eccezione dentro la Promise.
           job.stato = "error";
           job.risultato = `Output non JSON: ${job.stdout.slice(0, 300)}`;
+          registraFallimento(job.stdout + job.stderr, null);
         }
       } else {
         job.stato = "error";
         job.risultato = `Exit ${code}: ${job.stderr.slice(0, 500)}`;
+        // Anche stdout: con --output-format json un errore riconosciuto arriva
+        // spesso dentro il campo "result" del JSON, non su stderr.
+        registraFallimento(job.stderr + job.stdout, null);
       }
       job.finitoIl = Date.now();
       resolve();
@@ -758,12 +1202,19 @@ function eseguiClaude(prompt, cwd, sessionId, timeoutMs = 120000) {
       clearTimeout(timer);
       deregistra();
       if (scaduto) return; // il reject corretto lo emette il timer
-      if (code !== 0) return reject(new Error(`Exit ${code}: ${stderr}`));
+      if (code !== 0) {
+        registraFallimento(stderr + stdout, null);
+        return reject(new Error(`Exit ${code}: ${stderr}`));
+      }
       try {
         const r = JSON.parse(stdout);
         if (r?.session_id) ultimaSessione.set(cwdNorm, r.session_id);
+        // Uscita pulita non significa esito riuscito: Claude Code può terminare
+        // con codice 0 e riportare il fallimento dentro il JSON.
+        if (r?.is_error) registraFallimento(String(r.result ?? ""), r);
         resolve(r);
       } catch {
+        registraFallimento(stdout + stderr, null);
         reject(new Error(`Output non JSON: ${stdout.slice(0, 300)}`));
       }
     });
@@ -782,7 +1233,7 @@ function eseguiClaude(prompt, cwd, sessionId, timeoutMs = 120000) {
 
 const server = new McpServer({
   name: "claude-dispatch",
-  version: "0.3.0",
+  version: "0.4.0",
 });
 
 /**
@@ -921,15 +1372,34 @@ server.registerTool(
         }
       }
 
-      // --- TETTO RIGIDO -----------------------------------------------------
-      // Ultimo controllo prima dello spawn, dopo che eventuali "restart" hanno
-      // già liberato il loro posto.
+      // --- CIRCUITO E TETTO RIGIDO ------------------------------------------
+      // Il circuito va per primo: costa nulla e copre il caso in cui avviare un
+      // processo sarebbe soltanto uno spreco garantito.
+      const aperto = controllaCircuito();
+      if (aperto) {
+        return { content: [{ type: "text", text: aperto }], isError: true };
+      }
+
+      // Poi il tetto, dopo che eventuali "restart" hanno già liberato il posto.
       const rifiuto = controllaCapacita();
       if (rifiuto) {
         return { content: [{ type: "text", text: rifiuto }], isError: true };
       }
 
+      // Se siamo i primi a partire dopo una pausa lunga, si prende il lock: un
+      // eventuale rinnovo di token deve avvenire una volta sola.
+      const rilascia = await attendiRiscaldamento();
+      ultimaAttivita = Date.now();
+
       const id = avviaClaude(prompt, cwd, sessioneDaUsare);
+
+      if (rilascia) {
+        // Rilascio alla fine del job o allo scadere del tetto, quello che viene
+        // prima: un lavoro lungo non deve tenere fermi gli altri.
+        const job = jobs.get(id);
+        Promise.race([job.donePromise, sleep(RISCALDAMENTO_MAX_MS)]).then(rilascia);
+      }
+
       const nota = sessioneDaUsare ? ` (ripresa sessione ${sessioneDaUsare})` : " (sessione nuova)";
       return { content: [{ type: "text", text: `Avviato. job_id: ${id}${nota}` }] };
     } catch (err) {
@@ -965,6 +1435,11 @@ server.registerTool(
         return { content: [{ type: "text", text: `Directory inesistente: ${cwd}` }], isError: true };
       }
 
+      const aperto = controllaCircuito();
+      if (aperto) {
+        return { content: [{ type: "text", text: aperto }], isError: true };
+      }
+
       const rifiuto = controllaCapacita();
       if (rifiuto) {
         return { content: [{ type: "text", text: rifiuto }], isError: true };
@@ -975,13 +1450,23 @@ server.registerTool(
       // più facile da evitare. `fresh` resta la via d'uscita esplicita.
       const sessioneDaUsare = fresh ? undefined : session_id ?? ultimaSessione.get(normalizzaCwd(cwd));
 
-      const r = await eseguiClaude(prompt, cwd, sessioneDaUsare, timeout_ms);
-      return {
-        content: [{
-          type: "text",
-          text: `session_id: ${r.session_id}\ncosto: $${r.total_cost_usd ?? "?"}\nturni: ${r.num_turns ?? "?"}\n\n${r.result}`,
-        }],
-      };
+      const rilascia = await attendiRiscaldamento();
+      ultimaAttivita = Date.now();
+
+      try {
+        const r = await eseguiClaude(prompt, cwd, sessioneDaUsare, timeout_ms);
+        return {
+          content: [{
+            type: "text",
+            text: `session_id: ${r.session_id}\ncosto: $${r.total_cost_usd ?? "?"}\nturni: ${r.num_turns ?? "?"}\n\n${r.result}`,
+          }],
+        };
+      } finally {
+        // finally e non dopo il return: qui la via d'uscita per errore è
+        // frequente (timeout, exit non zero), e un lock non rilasciato in quel
+        // ramo bloccherebbe ogni avvio successivo fino al salvagente.
+        rilascia?.();
+      }
     } catch (err) {
       // isError segnala al modello che la risposta è un fallimento, invece di
       // lasciargliela interpretare come contenuto normale.
@@ -1004,18 +1489,50 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Se true misura CPU e memoria di ogni lavoro (richiede circa un secondo per lavoro)"),
+      riprova_auth: z
+        .boolean()
+        .optional()
+        .describe(
+          "Se true riabilita gli avvii dopo un blocco per autenticazione o quota. " +
+            "Usare solo dopo che l'utente ha confermato di aver risolto (login rifatto, token configurato, quota ripristinata)."
+        ),
     },
   },
-  async ({ dettaglio }) => {
+  async ({ dettaglio, riprova_auth }) => {
+    let riabilitato = false;
+    if (riprova_auth && circuito) {
+      // Riapertura esplicita: il blocco persistente non scade da solo, ed è
+      // giusto così — solo l'utente sa di aver fatto il login.
+      circuito = null;
+      riabilitato = true;
+    }
+
     const miei = lavoriAttivi();
     const altri = await scansionaAltri();
     const liberaMB = Math.round(os.freemem() / 1048576);
 
-    const righe = [
+    const righe = [];
+
+    if (riabilitato) {
+      righe.push("Blocco rimosso: gli avvii sono di nuovo consentiti.", "");
+    } else if (circuito) {
+      const da = Math.round((Date.now() - circuito.apertoIl) / 1000);
+      const quando = circuito.riapreA
+        ? `si riapre tra ${Math.max(0, Math.ceil((circuito.riapreA - Date.now()) / 1000))}s`
+        : "non si riapre da solo: richiede un intervento dell'utente";
+      righe.push(
+        `AVVII BLOCCATI (${circuito.tipo}, da ${da}s) — ${quando}`,
+        `Dettaglio: ${circuito.dettaglio}`,
+        ""
+      );
+    }
+
+    righe.push(
+      `Autenticazione: ${rilevaModoAuth().etichetta}`,
       `RAM libera: ${liberaMB} MB (soglia di blocco: ${SOGLIA_RAM_MB} MB)`,
       `Istanze gestite da claude-dispatch: ${miei.length} / ${MAX_CONCORRENTI}`,
-      "",
-    ];
+      ""
+    );
 
     if (!miei.length) {
       righe.push("(nessun lavoro attivo avviato da qui)");
@@ -1254,6 +1771,22 @@ server.registerTool(
 // ---------------------------------------------------------------------------
 
 const transport = new StdioServerTransport();
+
+// Unica riga di diagnostica all'avvio, su STDERR (mai stdout: corromperebbe il
+// protocollo). Finisce nel file di log accanto alla configurazione di Claude
+// Desktop, ed è la prima cosa da guardare quando "non parte niente": dice subito
+// se il server vede una credenziale e quale.
+{
+  const auth = rilevaModoAuth();
+  console.error(`[claude-dispatch 0.4.0] autenticazione: ${auth.etichetta}`);
+  if (auth.modo === "incerto") {
+    console.error(
+      "[claude-dispatch] nessuna credenziale nell'ambiente e nessun file di login trovato. " +
+        "Se Claude Code funziona da terminale ma non da qui, la causa quasi certa è una variabile " +
+        "esportata nella shell: va spostata nel campo \"env\" di claude_desktop_config.json."
+    );
+  }
+}
 
 // await al livello più esterno del modulo: possibile solo in ESM, da cui
 // l'obbligo di "type": "module" nel package.json.
