@@ -95,7 +95,7 @@ Lo stderr del server (dove finiscono i `console.error()`) è nel file `mcp-serve
 | `claude_run` | Esegue un prompt e attende la risposta. Per compiti brevi. |
 | `claude_start` | Avvia un lavoro in background, ritorna subito un `job_id`. |
 | `claude_wait` | Attende un job avviato; se non è pronto entro `hold_ms` (default 30s, massimo 60s) riporta "in corso". |
-| `claude_status` | Elenca le istanze di Claude Code attive e diagnostica quelle che sembrano bloccate. |
+| `claude_status` | Elenca le istanze attive, diagnostica quelle bloccate, mostra la credenziale in uso. |
 | `claude_kill` | Termina un job e tutti i suoi processi figli. |
 | `claude_kill_all` | Pulizia di emergenza: termina tutte le istanze. Richiede conferma esplicita. |
 
@@ -146,6 +146,62 @@ Dalla 0.3.0 il server **tiene traccia da solo dell'ultima sessione riuscita per 
 
 La mappa è indicizzata per progetto, con il percorso normalizzato (`path.resolve`, più lowercase su Windows). Senza quella normalizzazione `C:\progetti\app` e `C:/progetti/app/` sarebbero due progetti distinti, e né il resume né il guard scatterebbero.
 
+Da non confondere con il token di autenticazione: il `session_id` identifica una conversazione con Claude Code, il token identifica te. Vedi [Autenticazione](#autenticazione).
+
+## Autenticazione
+
+Il server non sceglie come autenticarti: si limita a osservare quale credenziale è presente. Ne supporta due, e la differenza non è solo di comodità.
+
+### Login salvato
+
+Il caso normale: hai eseguito `claude` da terminale e completato l'accesso. Il token OAuth ha una scadenza, e la prima invocazione dopo una pausa lunga lo rinnova riscrivendo il file di credenziali. È osservabile: quel file resta intoccato per un'intera giornata di lavoro e cambia solo al primo comando del mattino.
+
+Quella finestra di rinnovo è il punto debole. **Lanciando in parallelo, il dispatch può mandare due processi a freddo sullo stesso rinnovo**: uno ruota il token, l'altro resta con quello vecchio. Un utente al terminale apre una sessione per volta e non incontra mai questa corsa.
+
+Da qui il **lock di riscaldamento**: se non gira niente da mezz'ora, la prima invocazione prende un lock e le altre aspettano. Il rilascio avviene alla fine del lavoro o dopo 45 secondi, quello che viene prima — un lavoro lungo non deve tenere fermi gli altri — con un salvagente che apre comunque il lock, perché un lock senza scadenza è un deadlock in attesa di succedere.
+
+### Token a vita lunga
+
+Consigliato per questo server, perché **elimina il problema invece di gestirlo**: chi non usa il login salvato non attraversa mai il rinnovo automatico, e il lock di riscaldamento si disattiva da solo.
+
+```bash
+claude setup-token
+```
+
+Poi nel `claude_desktop_config.json`, accanto a `command` e `args`:
+
+```json
+"env": { "CLAUDE_CODE_OAUTH_TOKEN": "il-token" }
+```
+
+Il campo `env` non è opzionale: **una variabile esportata nella shell non arriva qui**. Claude Desktop non lancia il server da una shell, quindi né lui né i suoi figli la ereditano — è lo stesso meccanismo per cui serve il percorso assoluto a Node. Vale identico per `ANTHROPIC_API_KEY`, che il server riconosce allo stesso modo.
+
+### La trappola della precedenza
+
+Le credenziali d'ambiente prevalgono sul login salvato. Quindi se `CLAUDE_CODE_OAUTH_TOKEN` o `ANTHROPIC_API_KEY` sono nel campo `env` e vengono rifiutate, **rifare il login non serve a niente**: il login salvato non viene nemmeno consultato. Si rifà l'accesso, si rivede lo stesso errore e non si capisce perché.
+
+Per questo il server rileva quale credenziale è in uso e adatta il messaggio: con un token in ambiente dice di rigenerare quello, non di fare il login.
+
+Il rilevamento resta un'inferenza dall'esterno — il server vede il proprio `process.env` e l'esistenza del file di credenziali, niente di più. Su macOS il login può stare nel portachiavi senza che il file esista, quindi l'assenza del file è etichettata `incerto` e non "nessun login". La risposta autorevole la dà `/status` dentro una sessione interattiva di `claude`.
+
+Il modo rilevato compare in `claude_status` e in una riga di diagnostica su stderr all'avvio, nel file di log accanto alla configurazione. Se il server non parte, è la prima cosa da leggere.
+
+### Quando gli avvii si bloccano
+
+Un errore di autenticazione o di quota, riportato come fallimento generico, somiglia a un guasto passeggero: il modello riprova, e ogni tentativo è un processo che costa secondi e memoria per fallire in modo identico.
+
+Il server riconosce questi fallimenti e apre un **circuito** che fa fallire i successivi in un millisecondo, con un messaggio che dice cosa fare. Il riconoscimento usa i codici strutturati di Claude Code quando ci sono (`authentication_failed`, `oauth_org_not_allowed`) e altrimenti le formulazioni note dei messaggi.
+
+Il circuito si riapre sempre, a velocità diverse: un minuto per i fallimenti che un comando esterno può risolvere, cinque per quelli che richiedono un intervento e per i limiti di quota.
+
+**Perché anche i casi apparentemente definitivi si riaprono**: la corsa sul rinnovo descritta sopra non ha un messaggio suo, e può presentarsi con le stesse parole di un login davvero scaduto. Un blocco fino all'intervento manuale punirebbe una condizione che si sarebbe risolta da sola. Il compromesso è concedere un tentativo di verifica ogni cinque minuti: se il problema è reale quel tentativo fallisce e richiude il circuito, al costo di un processo ogni cinque minuti; se era spurio, il servizio riprende da solo.
+
+Per riabilitare subito, quando sai di aver risolto:
+
+```
+claude_status(riprova_auth: true)
+```
+
 ### Diagnosticare un lavoro che sembra bloccato
 
 A un processo headless non si può chiedere "sei ancora attivo?". Non è un demone, non ha un socket di controllo, e il suo stdin è già stato chiuso passandogli il prompt: non esiste un canale per interrogarlo.
@@ -168,6 +224,8 @@ Nessuno dei tre basta da solo. Insieme distinguono i tre casi che contano: morto
 - **Il timeout di `claude_run` uccide l'intero albero di processi**, agente incluso, e il lavoro parziale non è recuperabile. Se il compito potrebbe essere lungo, usa `claude_start`: lì il tempo non è un vincolo.
 - **La prima invocazione su un progetto è la più lenta.** Sembra un blocco, non lo è.
 - **L'identificazione delle istanze esterne è approssimativa.** Si cerca la stringa `claude` nella command line dei processi, quindi è un'euristica. Serve a mostrarle, mai a ucciderle senza conferma.
+- **Il riconoscimento dei fallimenti di autenticazione dipende dalle formulazioni dei messaggi.** I codici strutturati sono stabili, il testo no: se una versione di Claude Code cambia il fraseggio, un errore può sfuggire al circuito e tornare a essere ritentato. Nessun falso blocco, però — la classificazione gira solo sui rami di fallimento, mai su un esito riuscito che parla di autenticazione.
+- **Il rilevamento della credenziale è un'inferenza.** Il server legge il proprio `process.env` e verifica l'esistenza del file di login, niente di più. Su macOS un login nel portachiavi non produce quel file.
 - **Su Windows le misure di RAM e CPU sono poco significative.** Passando da `shell: true`, il pid che il server conosce è quello di `cmd.exe`, non dell'agente: va bene per sapere se il lavoro è vivo e per terminarlo, meno per pesarlo. Su Unix il pid è direttamente `claude` e i numeri sono reali.
 - **Nessun limite di spesa.** Il server non impone tetti di costo o di turni. Se servono, si passano a Claude Code con `--max-turns`.
 
